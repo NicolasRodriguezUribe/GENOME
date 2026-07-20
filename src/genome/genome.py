@@ -3,7 +3,7 @@ import random
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import numpy as np
 from loguru import logger
@@ -160,37 +160,82 @@ class Genome(BaseMethod):
 
         return selected_individuals.tolist()
 
-    def crossover(self, step: int, method: str):
-        logger.info(f"Start Crossover, method: {method}")
-        num_pairs = len(self.individuals) // 2
+    def select_mating_parents(
+        self,
+        *,
+        method: str,
+        parent_count: int,
+        pair_count: int,
+        step: int | None = None,
+    ) -> List[Tuple[Individual, ...]]:
+        if parent_count != 2:
+            raise ValueError(
+                f"Unsupported parent count: {parent_count}; expected 2"
+            )
+
         if method == "roulette":
             fitness_scores = [i.fitness_score for i in self.individuals]
             total_fitness = sum(fitness_scores)
             prob = [i / total_fitness for i in fitness_scores]
 
             pairs = []
-            for _ in range(num_pairs):
+            for _ in range(pair_count):
                 if random.random() <= self.cross_rate:
                     parents = np.random.choice(
-                        self.individuals, size=2, p=prob, 
+                        self.individuals,
+                        size=parent_count,
+                        p=prob,
                         replace=False,
                     )
                     pairs.append((parents[0], parents[1]))
         elif method == "random":
             pairs = []
-            for _ in range(num_pairs):
+            for _ in range(pair_count):
                 parents = np.random.choice(
-                    self.individuals, size=2, replace=False,
+                    self.individuals,
+                    size=parent_count,
+                    replace=False,
                 )
                 pairs.append((parents[0], parents[1]))
         else:
             raise ValueError(f"Invalid method: {method}")
 
-        for pair in pairs:
+        return pairs
+
+    def compute_crossover_weights(
+        self,
+        parents: Tuple[Individual, ...],
+        *,
+        pair_index: int,
+        step: int | None = None,
+    ) -> List[float]:
+        return [parent.fitness_score for parent in parents]
+
+    def crossover(
+        self,
+        method: str = "roulette",
+        *,
+        step: int | None = None,
+    ) -> None:
+        logger.info(f"Start Crossover, method: {method}")
+        num_pairs = len(self.individuals) // 2
+        pairs = self.select_mating_parents(
+            method=method,
+            parent_count=2,
+            pair_count=num_pairs,
+            step=step,
+        )
+
+        for pair_index, pair in enumerate(pairs):
             individual_id = uuid.uuid4().hex
+            weights = self.compute_crossover_weights(
+                pair,
+                pair_index=pair_index,
+                step=step,
+            )
             individual_weight = self.merge_lora_weights(
                 lora_state_dicts=[pair[0].x, pair[1].x],
-                weights=[pair[0].fitness_score, pair[1].fitness_score],
+                weights=weights,
                 method=self.cross_method,
                 density=0.7,
                 majority_sign_method="total",
@@ -232,7 +277,7 @@ class Genome(BaseMethod):
     def _step(self, step: int, method: str):
         start_time = time.time()
         # 1. crossover
-        self.crossover(step=step, method=method)
+        self.crossover(method=method, step=step)
         # 2. mutation, mutation create new individual
         self.mutation()
         # 3. evaluate
