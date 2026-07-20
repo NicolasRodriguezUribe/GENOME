@@ -3,7 +3,7 @@ import random
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 from loguru import logger
@@ -36,6 +36,70 @@ class Genome(BaseMethod):
 
         self.method = config.method
 
+    def update_evaluated_state(
+        self,
+        *,
+        step: int,
+        weighted_scores: Dict[str, Dict[str, Any]],
+    ) -> None:
+        for individual_id, result in weighted_scores.items():
+            self.update_global(
+                id=individual_id,
+                fitness_score=result['weighted_score'],
+                path=result['path'],
+                task_scores=result['task_scores']
+            )
+
+    def update_optimization_state(
+        self,
+        *,
+        step: int,
+        elapsed_time: float,
+        weighted_scores: Dict[str, Dict[str, Any]],
+    ) -> None:
+        self.update_optim_state(
+            step=step,
+            time=elapsed_time,
+            weighted_scores=weighted_scores,
+        )
+        self.save_optim_state(self.state)
+
+    def report_progress(self, *, step: int) -> None:
+        self.report_state(step=step)
+
+    def should_stop(self, *, step: int) -> bool:
+        if self.patience_flag == True:
+            self.global_patience_counter += 1
+            if (
+                self.global_patience_counter > self.early_stop_iter
+                and self.early_stop
+            ):
+                logger.info("Early stop triggered.")
+                return True
+        else:
+            self.global_patience_counter = 0
+            self.patience_flag = True
+        return False
+
+    def finalize_results(self, *, elapsed_time: float) -> Any:
+        # test performance
+        self.ensemble_test(individuals=self.individuals, split="test")
+        try:
+            self.save_final_state(
+                individuals=self.individuals,
+                time=elapsed_time,
+            )
+        except Exception as e:
+            self.save_optim_state(self.state)
+            logger.error(f"Error saving final state: {e}")
+
+        if self.plot_enabled:
+            try:
+                self.generate_plots()
+            except Exception as e:
+                logger.error(f"Error generating plots: {e}")
+        return None
+
     def initialize(self) -> None:
         logger.info(f"Initializing population...")
         start_time = time.time()
@@ -64,19 +128,16 @@ class Genome(BaseMethod):
             self.individuals.append(individual)
         
         weighted_scores = self.evaluate(individuals=self.individuals, split="valid")
-        for individual_id, result in weighted_scores.items():
-            self.update_global(
-                id=individual_id,
-                fitness_score=result['weighted_score'],
-                path=result['path'],
-                task_scores=result['task_scores']
-            )
+        self.update_evaluated_state(step=0, weighted_scores=weighted_scores)
         end_time = time.time()
         logger.info(f"Init time: {(end_time - start_time):.2f} seconds.")
 
-        self.update_optim_state(step = 0, time=end_time-start_time, weighted_scores=weighted_scores)
-        self.save_optim_state(self.state)
-        self.report_state(step=0)
+        self.update_optimization_state(
+            step=0,
+            elapsed_time=end_time-start_time,
+            weighted_scores=weighted_scores,
+        )
+        self.report_progress(step=0)
 
     def selection(self, method: str) -> List[Individual]:
         # check if the population is full
@@ -284,21 +345,21 @@ class Genome(BaseMethod):
         ## 3.1 get weighted scores
         weighted_scores = self.evaluate(individuals=self.individuals, split="valid")
         ## 3.2 update global
-        for individual_id, result in weighted_scores.items():
-            self.update_global(
-                id=individual_id,
-                fitness_score=result['weighted_score'],
-                path=result['path'],
-                task_scores=result['task_scores']
-            )
+        self.update_evaluated_state(
+            step=step,
+            weighted_scores=weighted_scores,
+        )
         # 4. selection
         self.individuals = self.selection(method="tournament")
         end_time = time.time()
         logger.info(f"Step {step} takes {(end_time - start_time):.2f} seconds.")
         # 5. save state
-        self.update_optim_state(step=step, time=end_time - start_time, weighted_scores=weighted_scores)
-        self.save_optim_state(self.state)
-        self.report_state(step=step)
+        self.update_optimization_state(
+            step=step,
+            elapsed_time=end_time - start_time,
+            weighted_scores=weighted_scores,
+        )
+        self.report_progress(step=step)
     
     def print_config(self):
         logger.info(f"GA config: ")
@@ -319,29 +380,11 @@ class Genome(BaseMethod):
 
         method = self.method
         self.initialize()
-        for i in range(1, self.epochs+1):
-            self._step(step=i, method=method)
+        for step in range(1, self.epochs+1):
+            self._step(step=step, method=method)
 
-            if self.patience_flag == True:
-                self.global_patience_counter += 1
-                if self.global_patience_counter > self.early_stop_iter and self.early_stop:
-                    logger.info("Early stop triggered.")
-                    break
-            else:
-                self.global_patience_counter = 0
-                self.patience_flag = True
-            
-        # test performance
-        self.ensemble_test(individuals=self.individuals, split="test")
-        end_time = time.time()  
-        try:
-            self.save_final_state(individuals=self.individuals, time=end_time-start_time)
-        except Exception as e:
-            self.save_optim_state(self.state)
-            logger.error(f"Error saving final state: {e}")
-            
-        if self.plot_enabled:
-            try:
-                self.generate_plots()
-            except Exception as e:
-                logger.error(f"Error generating plots: {e}")
+            if self.should_stop(step=step):
+                break
+
+        end_time = time.time()
+        return self.finalize_results(elapsed_time=end_time-start_time)
