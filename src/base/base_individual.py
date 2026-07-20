@@ -1,7 +1,7 @@
-from typing import Dict, List
-from transformers import AutoTokenizer
+from typing import Any, Dict, List
 from loguru import logger
 from src.utils import save_lora_weight
+from src.base.tokenizer_provider import get_shared_tokenizer
 from abc import ABC, abstractmethod
 from openai import OpenAI
 from src.evaluate.factory import EvaluatorFactory
@@ -15,7 +15,8 @@ class BaseIndividual(ABC):
         self.id = id
         self.x = x
         self.model_name_or_path = model_name_or_path
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+        self._tokenizer_override = None
+        self._has_tokenizer_override = False
         
         self.weight_path = weight_path
         self.config_path = lora_config_path
@@ -28,6 +29,17 @@ class BaseIndividual(ABC):
 
         self.evaluated = {}
         self.predictions = {}
+
+    @property
+    def tokenizer(self) -> Any:
+        if self._has_tokenizer_override:
+            return self._tokenizer_override
+        return get_shared_tokenizer(self.model_name_or_path)
+
+    @tokenizer.setter
+    def tokenizer(self, value: Any) -> None:
+        self._tokenizer_override = value
+        self._has_tokenizer_override = True
     
     def save_individual(self, save_path):
         save_lora_weight(

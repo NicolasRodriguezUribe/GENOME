@@ -10,7 +10,7 @@ from datasets import load_dataset, Dataset, disable_progress_bars
 from loguru import logger
 from src.deploy_vllm import online_load_lora, online_unload_lora
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from transformers import AutoTokenizer
+from src.base.tokenizer_provider import get_shared_tokenizer
 import json
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
 import math
@@ -52,7 +52,7 @@ class FLORES101(Evaluator):
             os.getenv("GENOME_MODEL_PATH")
             or "/mnt/shared-storage-user/zhangyiqun/models/gemma-2-2b-it"
         )
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+        self.tokenizer = get_shared_tokenizer(model_name_or_path)
         self.number_shots: int = 3
         
     def load_data(self, split: str, max_samples: int | None = None) -> Dataset:

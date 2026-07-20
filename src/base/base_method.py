@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from src.evaluate.bert_score import get_best_sentence
 from src.evaluate.FLORES101.scoring import calcuate_bleu_score
+from src.base.tokenizer_provider import get_shared_tokenizer
 
 
 class BaseMethod(ABC):
@@ -737,8 +738,7 @@ class BaseMethod(ABC):
         }
     
     def _majority_vote_similarity(self, task: str, results: List[Dict]) -> Dict:
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.model_name_or_path)
+        tokenizer = get_shared_tokenizer(self.model_name_or_path)
         def single_vote(question_id: str, votes: Dict) -> Dict:
             reference_answer = votes['reference_answer']
             bert_score_result = get_best_sentence(sentence_list=votes['predicted_answers'])

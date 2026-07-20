@@ -9,6 +9,7 @@ from loguru import logger
 from peft import LoraConfig
 from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
+from src.base.tokenizer_provider import get_shared_tokenizer
 
 
 def load_lora_weight(lora_path: str):
@@ -19,7 +20,7 @@ def save_lora_weight(lora_weight, lora_path: str, tokenizer: AutoTokenizer | str
     assert config is not None, "LoraConfig must be provided."
     
     if isinstance(tokenizer, str):
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer)
+        tokenizer = get_shared_tokenizer(tokenizer)
     if isinstance(config, str):
         config = LoraConfig.from_pretrained(config)
         
