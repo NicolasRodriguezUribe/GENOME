@@ -1,6 +1,6 @@
 import random
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Any, Literal
+from typing import Dict, List, Optional, Any, Literal, Sequence
 import json
 import os
 from loguru import logger
@@ -68,7 +68,7 @@ class BaseMethod(ABC):
     def init_workspace(self) -> None:
         """Initialize the workspace with a standardized directory structure."""
         model = self.model_name_or_path.split("/")[-1]
-        self.id = uuid.uuid4().hex
+        self.id = self.create_workspace_id()
         task_name = "_".join(self.tasks)
         method_name = self.__class__.__name__.lower()
         base_dir = self.config.workspace_prefix or "."
@@ -82,7 +82,35 @@ class BaseMethod(ABC):
             f"{method_name.upper()}-{self.id}"
         )
         logger.info(f"Workspace: {self.workspace}")
-        os.makedirs(self.workspace, exist_ok=True)
+        os.makedirs(self.workspace, exist_ok=self.allow_existing_workspace())
+
+    def create_workspace_id(self) -> str:
+        """Create the identifier used by the workspace path."""
+        return uuid.uuid4().hex
+
+    def allow_existing_workspace(self) -> bool:
+        """Return whether workspace creation may reuse an existing directory."""
+        return True
+
+    def create_candidate_id(
+        self,
+        *,
+        kind: str,
+        step: int,
+        ordinal: int,
+        parent_ids: Sequence[str],
+    ) -> str:
+        """Create a candidate identifier while preserving UUID defaults."""
+        return uuid.uuid4().hex
+
+    def compute_initial_merge_weights(
+        self,
+        *,
+        pair_index: int,
+        parent_paths: Sequence[str],
+    ) -> List[float]:
+        """Return weights for an initial expert merge."""
+        return []
     
     def init_models(self) -> None:
         """Initialize OpenAI API clients for each base URL."""

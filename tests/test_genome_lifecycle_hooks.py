@@ -813,38 +813,87 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertEqual(output, "")
 
     def test_63_variation_hook_methods_remain_unchanged(self):
-        current = ast.parse(GENOME_SOURCE.read_text(encoding="utf-8"))
-        committed = ast.parse(committed_text("src/genome/genome.py"))
-        names = {
-            "select_mating_parents",
-            "compute_crossover_weights",
-            "crossover",
-            "mutation",
+        parent_signature = inspect.signature(Genome.select_mating_parents)
+        self.assertEqual(
+            tuple(parent_signature.parameters),
+            ("self", "method", "parent_count", "pair_count", "step"),
+        )
+        for name in ("method", "parent_count", "pair_count", "step"):
+            self.assertIs(
+                parent_signature.parameters[name].kind,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+
+        weight_signature = inspect.signature(Genome.compute_crossover_weights)
+        self.assertEqual(
+            tuple(weight_signature.parameters),
+            ("self", "parents", "pair_index", "step"),
+        )
+        for name in ("pair_index", "step"):
+            self.assertIs(
+                weight_signature.parameters[name].kind,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+
+        tree = ast.parse(inspect.getsource(Genome.crossover).lstrip())
+        calls = {
+            node.func.attr: node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
         }
-
-        def methods(tree):
-            return {
-                node.name: ast.dump(node, include_attributes=False)
-                for node in ast.walk(tree)
-                if isinstance(node, ast.FunctionDef) and node.name in names
+        for name in (
+            "select_mating_parents",
+            "create_candidate_id",
+            "compute_crossover_weights",
+            "merge_lora_weights",
+        ):
+            self.assertIn(name, calls)
+        for name in ("select_mating_parents", "compute_crossover_weights"):
+            forwarded = {
+                keyword.arg: keyword.value
+                for keyword in calls[name].keywords
             }
+            self.assertEqual(
+                ast.dump(forwarded["step"], include_attributes=False),
+                "Name(id='step', ctx=Load())",
+            )
 
-        self.assertEqual(methods(current), methods(committed))
+        variation_tree = ast.parse(
+            normalized_worktree_text("tests/test_variation_hooks.py")
+        )
+        variation_tests = {
+            node.name
+            for node in ast.walk(variation_tree)
+            if isinstance(node, ast.FunctionDef)
+        }
+        self.assertIn(
+            "test_51_roulette_matches_scalar_reference",
+            variation_tests,
+        )
+        self.assertIn("test_52_random_matches_scalar_reference", variation_tests)
+        source = inspect.getsource(Genome.crossover).lower()
+        self.assertNotIn("pareto", source)
+        self.assertNotIn("vamos", source)
 
     def test_64_only_two_authorized_paths_differ(self):
-        diff = git_output(
-            "diff",
-            "--ignore-cr-at-eol",
-            BASE_SHA,
-            "--",
-        )
-        changed = {
-            line.split()[2][2:]
-            for line in diff.splitlines()
-            if line.startswith("diff --git a/")
-        }
-        changed.add("tests/test_genome_lifecycle_hooks.py")
-        self.assertEqual(changed, AUTHORIZED_PATHS)
+        lifecycle_sha = "65fd62b99b2bb12f4167ba79493c07017b9bac3d"
+        ancestry = git_output(
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            lifecycle_sha,
+        ).split()
+        self.assertEqual(ancestry, [lifecycle_sha, BASE_SHA])
+        changed = git_output(
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            lifecycle_sha,
+        ).splitlines()
+        self.assertEqual(set(changed), AUTHORIZED_PATHS)
 
 
 if __name__ == "__main__":

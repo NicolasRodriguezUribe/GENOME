@@ -1,7 +1,7 @@
 import os
 import random
 import uuid
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 import torch
 from loguru import logger
@@ -22,7 +22,14 @@ class Individual(BaseIndividual):
         self.parent = parent
         self.from_mutation = from_mutation
 
-    def mutation(self, individual_mutation_rate: float, gene_mutation_rate: float, sigma: float=0.01, best_fitness_score: float=-100):
+    def mutation(
+        self,
+        individual_mutation_rate: float,
+        gene_mutation_rate: float,
+        sigma: float = 0.01,
+        best_fitness_score: float = -100,
+        candidate_id_factory: Optional[Callable[[], str]] = None,
+    ):
         # if self.fitness_score >= best_fitness_score:
         #     logger.info(f"Individual {self.id} (fitness score: {self.fitness_score:.4f}) is the best individual, no mutation")
         #     # do nothing
@@ -45,7 +52,11 @@ class Individual(BaseIndividual):
             # reset individual state
             # self.x = mutated_weights
             old_id = self.id
-            new_id = uuid.uuid4().hex
+            new_id = (
+                uuid.uuid4().hex
+                if candidate_id_factory is None
+                else candidate_id_factory()
+            )
 
             logger.info(f"Individual {old_id} (fitness score: {self.fitness_score:.4f}) mutated into {new_id}")
             

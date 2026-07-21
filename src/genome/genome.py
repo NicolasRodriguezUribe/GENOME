@@ -107,11 +107,20 @@ class Genome(BaseMethod):
         self.individuals = []
 
         expert_pairs = self.generate_pair_sequences(pools=self.pools, n_samples=self.N, seed=self.seed)
-        for expert_pair in expert_pairs:
-            individual_id = uuid.uuid4().hex
+        for pair_index, expert_pair in enumerate(expert_pairs):
+            individual_id = self.create_candidate_id(
+                kind="initial",
+                step=0,
+                ordinal=pair_index,
+                parent_ids=expert_pair,
+            )
+            initial_weights = self.compute_initial_merge_weights(
+                pair_index=pair_index,
+                parent_paths=expert_pair,
+            )
             individual_weight = self.merge_lora_weights(
                 lora_state_dicts=[load_lora_weight(expert_pair[0]), load_lora_weight(expert_pair[1])],
-                weights=[], 
+                weights=initial_weights,
                 method=self.combine_method,
                 density=0.7,
                 majority_sign_method="total"
@@ -288,7 +297,12 @@ class Genome(BaseMethod):
         )
 
         for pair_index, pair in enumerate(pairs):
-            individual_id = uuid.uuid4().hex
+            individual_id = self.create_candidate_id(
+                kind="crossover",
+                step=0 if step is None else step,
+                ordinal=pair_index,
+                parent_ids=tuple(parent.id for parent in pair),
+            )
             weights = self.compute_crossover_weights(
                 pair,
                 pair_index=pair_index,
@@ -315,8 +329,13 @@ class Genome(BaseMethod):
 
         logger.info(f"Crossover completed, current population size: {len(self.individuals)}")
 
-    def mutation(self):
+    def mutation(self, *, step: int | None = None):
         logger.info(f"Start mutation...")
+        mutation_step = (
+            getattr(self, "_genome_mutation_step", 0)
+            if step is None
+            else step
+        )
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = [
                 executor.submit(
@@ -325,7 +344,17 @@ class Genome(BaseMethod):
                     gene_mutation_rate=self.gene_mutation_rate,
                     sigma=self.sigma,
                     best_fitness_score=self.global_max_fitness_score,
-                ) for individual in self.individuals
+                    candidate_id_factory=(
+                        lambda individual=individual, ordinal=ordinal: (
+                            self.create_candidate_id(
+                                kind="mutation",
+                                step=mutation_step,
+                                ordinal=ordinal,
+                                parent_ids=(individual.id,),
+                            )
+                        )
+                    ),
+                ) for ordinal, individual in enumerate(self.individuals)
             ]
 
             for future in as_completed(futures):
@@ -340,7 +369,11 @@ class Genome(BaseMethod):
         # 1. crossover
         self.crossover(method=method, step=step)
         # 2. mutation, mutation create new individual
-        self.mutation()
+        self._genome_mutation_step = step
+        try:
+            self.mutation()
+        finally:
+            del self._genome_mutation_step
         # 3. evaluate
         ## 3.1 get weighted scores
         weighted_scores = self.evaluate(individuals=self.individuals, split="valid")
