@@ -25,6 +25,8 @@ from src.base.tokenizer_provider import get_shared_tokenizer
 
 EVALUATION_EVENT_SCHEMA = "genome.evaluation-event/v1"
 _EVALUATION_ERROR_MESSAGE_LIMIT = 512
+ARTIFACT_EVENT_SCHEMA = "genome.candidate-artifact-event/v1"
+_ARTIFACT_ERROR_MESSAGE_LIMIT = 512
 
 
 class BaseMethod(ABC):
@@ -123,6 +125,41 @@ class BaseMethod(ABC):
 
         return None
 
+    def on_candidate_artifact_event(
+        self,
+        event: Mapping[str, Any],
+    ) -> None:
+        """Observe candidate artifact state; scalar GENOME retains no events."""
+
+        return None
+
+    def _emit_candidate_artifact_event(
+        self,
+        event_kind: str,
+        *,
+        candidate_id: str,
+        candidate_kind: str,
+        step: int,
+        ordinal: int,
+        ordered_parent_ids: Sequence[str],
+        artifact_path: str,
+        **fields: Any,
+    ) -> None:
+        event = {
+            "schema_version": ARTIFACT_EVENT_SCHEMA,
+            "event_kind": event_kind,
+            "candidate_id": candidate_id,
+            "candidate_kind": candidate_kind,
+            "step": step,
+            "ordinal": ordinal,
+            "ordered_parent_ids": list(ordered_parent_ids),
+            "artifact_path": artifact_path,
+            "artifact_path_kind": "directory",
+            "owned_by_current_run": True,
+            **fields,
+        }
+        self.on_candidate_artifact_event(event)
+
     def _emit_evaluation_event(self, kind: str, **fields: Any) -> None:
         event = {
             "schema_version": EVALUATION_EVENT_SCHEMA,
@@ -143,6 +180,10 @@ class BaseMethod(ABC):
     @staticmethod
     def _bounded_evaluation_error(error: Exception) -> str:
         return str(error)[:_EVALUATION_ERROR_MESSAGE_LIMIT]
+
+    @staticmethod
+    def _bounded_candidate_artifact_error(error: Exception) -> str:
+        return str(error)[:_ARTIFACT_ERROR_MESSAGE_LIMIT]
     
     def init_models(self) -> None:
         """Initialize OpenAI API clients for each base URL."""

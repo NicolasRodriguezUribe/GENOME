@@ -114,27 +114,78 @@ class Genome(BaseMethod):
                 ordinal=pair_index,
                 parent_ids=expert_pair,
             )
-            initial_weights = self.compute_initial_merge_weights(
-                pair_index=pair_index,
-                parent_paths=expert_pair,
+            individual_path = os.path.join(
+                self.workspace,
+                f"individual_{individual_id}",
             )
-            individual_weight = self.merge_lora_weights(
-                lora_state_dicts=[load_lora_weight(expert_pair[0]), load_lora_weight(expert_pair[1])],
-                weights=initial_weights,
-                method=self.combine_method,
-                density=0.7,
-                majority_sign_method="total"
+            parent_ids = tuple(str(parent) for parent in expert_pair)
+            self._emit_candidate_artifact_event(
+                "candidate_artifact_planned",
+                candidate_id=individual_id,
+                candidate_kind="initial",
+                step=0,
+                ordinal=pair_index,
+                ordered_parent_ids=parent_ids,
+                artifact_path=individual_path,
+                path_preexisted=os.path.exists(individual_path),
+                write_started=False,
             )
-            individual = Individual(
-                id=individual_id,
-                x=individual_weight,
-                weight_path=os.path.join(self.workspace, f"individual_{individual_id}"),
-                parent=expert_pair,
-                lora_config_path=self.pools[0],
-                model_name_or_path=self.model_name_or_path,
+            try:
+                initial_weights = self.compute_initial_merge_weights(
+                    pair_index=pair_index,
+                    parent_paths=expert_pair,
+                )
+                individual_weight = self.merge_lora_weights(
+                    lora_state_dicts=[
+                        load_lora_weight(expert_pair[0]),
+                        load_lora_weight(expert_pair[1]),
+                    ],
+                    weights=initial_weights,
+                    method=self.combine_method,
+                    density=0.7,
+                    majority_sign_method="total",
+                )
+                individual = Individual(
+                    id=individual_id,
+                    x=individual_weight,
+                    weight_path=individual_path,
+                    parent=expert_pair,
+                    lora_config_path=self.pools[0],
+                    model_name_or_path=self.model_name_or_path,
+                )
+                individual.save_individual(save_path=individual.weight_path)
+                self.individuals.append(individual)
+            except Exception as error:
+                try:
+                    self._emit_candidate_artifact_event(
+                        "candidate_artifact_failed",
+                        candidate_id=individual_id,
+                        candidate_kind="initial",
+                        step=0,
+                        ordinal=pair_index,
+                        ordered_parent_ids=parent_ids,
+                        artifact_path=individual_path,
+                        error_type=type(error).__name__,
+                        error_message=self._bounded_candidate_artifact_error(error),
+                        artifact_exists_after_failure=os.path.exists(individual_path),
+                        partial_artifact_possible=True,
+                        write_completed=False,
+                    )
+                except Exception:
+                    pass
+                raise
+            self._emit_candidate_artifact_event(
+                "candidate_artifact_ready",
+                candidate_id=individual_id,
+                candidate_kind="initial",
+                step=0,
+                ordinal=pair_index,
+                ordered_parent_ids=parent_ids,
+                artifact_path=individual_path,
+                write_completed=True,
+                artifact_exists=os.path.exists(individual_path),
+                candidate_registered=True,
             )
-            individual.save_individual(save_path=individual.weight_path)
-            self.individuals.append(individual)
         
         weighted_scores = self.evaluate(individuals=self.individuals, split="valid")
         self.update_evaluated_state(step=0, weighted_scores=weighted_scores)
@@ -303,29 +354,78 @@ class Genome(BaseMethod):
                 ordinal=pair_index,
                 parent_ids=tuple(parent.id for parent in pair),
             )
-            weights = self.compute_crossover_weights(
-                pair,
-                pair_index=pair_index,
-                step=step,
+            crossover_step = 0 if step is None else step
+            individual_path = os.path.join(
+                self.workspace,
+                f"individual_{individual_id}",
             )
-            individual_weight = self.merge_lora_weights(
-                lora_state_dicts=[pair[0].x, pair[1].x],
-                weights=weights,
-                method=self.cross_method,
-                density=0.7,
-                majority_sign_method="total",
-                alpha=1.2,
+            parent_ids = tuple(str(parent.id) for parent in pair)
+            self._emit_candidate_artifact_event(
+                "candidate_artifact_planned",
+                candidate_id=individual_id,
+                candidate_kind="crossover",
+                step=crossover_step,
+                ordinal=pair_index,
+                ordered_parent_ids=parent_ids,
+                artifact_path=individual_path,
+                path_preexisted=os.path.exists(individual_path),
+                write_started=False,
             )
-            individual = Individual(
-                id=individual_id,
-                x=individual_weight,
-                weight_path=os.path.join(self.workspace, f"individual_{individual_id}"),
-                parent=pair,
-                lora_config_path=self.pools[0],
-                model_name_or_path=self.model_name_or_path,
+            try:
+                weights = self.compute_crossover_weights(
+                    pair,
+                    pair_index=pair_index,
+                    step=step,
+                )
+                individual_weight = self.merge_lora_weights(
+                    lora_state_dicts=[pair[0].x, pair[1].x],
+                    weights=weights,
+                    method=self.cross_method,
+                    density=0.7,
+                    majority_sign_method="total",
+                    alpha=1.2,
+                )
+                individual = Individual(
+                    id=individual_id,
+                    x=individual_weight,
+                    weight_path=individual_path,
+                    parent=pair,
+                    lora_config_path=self.pools[0],
+                    model_name_or_path=self.model_name_or_path,
+                )
+                individual.save_individual(save_path=individual.weight_path)
+                self.individuals.append(individual)
+            except Exception as error:
+                try:
+                    self._emit_candidate_artifact_event(
+                        "candidate_artifact_failed",
+                        candidate_id=individual_id,
+                        candidate_kind="crossover",
+                        step=crossover_step,
+                        ordinal=pair_index,
+                        ordered_parent_ids=parent_ids,
+                        artifact_path=individual_path,
+                        error_type=type(error).__name__,
+                        error_message=self._bounded_candidate_artifact_error(error),
+                        artifact_exists_after_failure=os.path.exists(individual_path),
+                        partial_artifact_possible=True,
+                        write_completed=False,
+                    )
+                except Exception:
+                    pass
+                raise
+            self._emit_candidate_artifact_event(
+                "candidate_artifact_ready",
+                candidate_id=individual_id,
+                candidate_kind="crossover",
+                step=crossover_step,
+                ordinal=pair_index,
+                ordered_parent_ids=parent_ids,
+                artifact_path=individual_path,
+                write_completed=True,
+                artifact_exists=os.path.exists(individual_path),
+                candidate_registered=True,
             )
-            individual.save_individual(save_path=individual.weight_path)
-            self.individuals.append(individual)
 
         logger.info(f"Crossover completed, current population size: {len(self.individuals)}")
 
@@ -354,6 +454,11 @@ class Genome(BaseMethod):
                             )
                         )
                     ),
+                    candidate_artifact_event_callback=(
+                        self._emit_candidate_artifact_event
+                    ),
+                    candidate_artifact_step=mutation_step,
+                    candidate_artifact_ordinal=ordinal,
                 ) for ordinal, individual in enumerate(self.individuals)
             ]
 
