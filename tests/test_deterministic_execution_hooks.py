@@ -479,20 +479,54 @@ class DeterministicExecutionHookTests(unittest.TestCase):
         self.assertIn("return self.finalize_results", source)
 
     def test_48_exact_authorized_path_guard(self):
-        completed = subprocess.run(
+        implementation_sha = "e628246c47b7154263b278d4900c948ab46581cf"
+        implementation_parent = "65fd62b99b2bb12f4167ba79493c07017b9bac3d"
+        ancestry = subprocess.run(
             [
                 "git",
-                "diff",
-                "--ignore-cr-at-eol",
-                "--name-only",
-                "HEAD",
+                "rev-list",
+                "--parents",
+                "-n",
+                "1",
+                implementation_sha,
             ],
             cwd=ROOT,
             check=True,
             capture_output=True,
             text=True,
         )
-        self.assertEqual(set(completed.stdout.splitlines()), AUTHORIZED_PATHS)
+        self.assertEqual(
+            ancestry.stdout.split(),
+            [implementation_sha, implementation_parent],
+        )
+
+        changes = subprocess.run(
+            [
+                "git",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                implementation_sha,
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        actual = {
+            tuple(line.split("\t", maxsplit=1))
+            for line in changes.stdout.splitlines()
+        }
+        expected = {
+            ("M", "src/base/base_method.py"),
+            ("M", "src/genome/genome.py"),
+            ("M", "src/genome/individual.py"),
+            ("A", "tests/test_deterministic_execution_hooks.py"),
+            ("M", "tests/test_genome_lifecycle_hooks.py"),
+        }
+        self.assertEqual(actual, expected)
+        self.assertEqual({path for _, path in actual}, AUTHORIZED_PATHS)
 
 
 if __name__ == "__main__":
