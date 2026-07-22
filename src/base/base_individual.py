@@ -60,7 +60,18 @@ class BaseIndividual(ABC):
 
         return bool(self.evaluated.get(task, False)) and not return_predictions
     
-    def fitness(self, task: str, llm: OpenAI, lora_path: str, split: str, calculate_ppl: bool=False, return_predictions: bool=False, max_samples: int | None = None, **kwargs) -> Dict:
+    def fitness(
+        self,
+        task: str,
+        llm: OpenAI,
+        lora_path: str,
+        split: str,
+        calculate_ppl: bool = False,
+        return_predictions: bool = False,
+        max_samples: int | None = None,
+        cache_hit_override: bool | None = None,
+        **kwargs,
+    ) -> Dict:
         """Calculate the fitness of the individual.
         Returns:
             Dict: The fitness score, id and weight path of the individual.
@@ -68,10 +79,17 @@ class BaseIndividual(ABC):
         if task not in self.evaluated:
             self.evaluated[task] = False
         
-        if self.is_task_evaluation_cached(
-            task=task,
-            return_predictions=return_predictions,
-        ):
+        if cache_hit_override is not None and type(cache_hit_override) is not bool:
+            raise TypeError("cache_hit_override must be a bool or None")
+        cache_hit = (
+            self.is_task_evaluation_cached(
+                task=task,
+                return_predictions=return_predictions,
+            )
+            if cache_hit_override is None
+            else cache_hit_override and not return_predictions
+        )
+        if cache_hit:
             return {
                 "id": self.id,
                 "path": lora_path,

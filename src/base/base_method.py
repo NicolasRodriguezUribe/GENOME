@@ -125,6 +125,68 @@ class BaseMethod(ABC):
 
         return None
 
+    def get_evaluation_cache_context(
+        self,
+        *,
+        individual: Any,
+        task_name: str,
+        split: str,
+    ) -> str | None:
+        """Return an optional cache context without changing scalar defaults."""
+
+        return None
+
+    def is_evaluation_cache_hit(
+        self,
+        *,
+        individual: Any,
+        task_name: str,
+        split: str,
+        cache_context: str | None,
+    ) -> bool:
+        """Apply the legacy cache predicate by default."""
+
+        cache_probe = getattr(
+            individual,
+            "is_task_evaluation_cached",
+            None,
+        )
+        if callable(cache_probe):
+            return bool(
+                cache_probe(
+                    task=task_name,
+                    return_predictions=False,
+                )
+            )
+        return bool(
+            getattr(individual, "evaluated", {}).get(task_name, False)
+        )
+
+    def record_evaluation_cache_context(
+        self,
+        *,
+        individual: Any,
+        task_name: str,
+        split: str,
+        cache_context: str | None,
+    ) -> None:
+        """Observe successful cache context registration; default is a no-op."""
+
+        return None
+
+    def _evaluation_cache_context_events_enabled(self) -> bool:
+        """Return whether a subclass adopted the cache-context protocol."""
+
+        method_type = type(self)
+        return any(
+            getattr(method_type, name) is not getattr(BaseMethod, name)
+            for name in (
+                "get_evaluation_cache_context",
+                "is_evaluation_cache_hit",
+                "record_evaluation_cache_context",
+            )
+        )
+
     def on_candidate_artifact_event(
         self,
         event: Mapping[str, Any],
@@ -293,6 +355,9 @@ class BaseMethod(ABC):
         candidate_ordinals: Optional[Dict[int, int]] = None,
         task_ordinal: Optional[int] = None,
         task_count: Optional[int] = None,
+        cache_metadata: Optional[
+            Dict[tuple[int, str], Dict[str, Any]]
+        ] = None,
     ) -> Dict[str, Any]:
         """Evaluate individuals on a single task."""
         if max_valid_samples is None:
@@ -314,15 +379,28 @@ class BaseMethod(ABC):
                 request_ordinal = (
                     candidate_ordinal * task_count + task_ordinal
                 )
-                cache_probe = getattr(
-                    individual,
-                    "is_task_evaluation_cached",
-                    None,
-                )
-                cache_hit = (
-                    bool(cache_probe(task=task, return_predictions=False))
-                    if callable(cache_probe)
-                    else bool(getattr(individual, "evaluated", {}).get(task, False))
+                metadata_key = (id(individual), str(task))
+                if cache_metadata is None:
+                    cache_context = self.get_evaluation_cache_context(
+                        individual=individual,
+                        task_name=str(task),
+                        split=str(split),
+                    )
+                    cache_hit = self.is_evaluation_cache_hit(
+                        individual=individual,
+                        task_name=str(task),
+                        split=str(split),
+                        cache_context=cache_context,
+                    )
+                else:
+                    metadata = cache_metadata[metadata_key]
+                    cache_context = metadata["cache_context"]
+                    cache_hit = bool(metadata["cache_hit"])
+                context_observable = cache_context is not None
+                decision_source = (
+                    "genome-mo-context-fingerprint"
+                    if context_observable
+                    else "upstream-legacy"
                 )
                 identity = {
                     "candidate_id": str(individual.id),
@@ -333,6 +411,12 @@ class BaseMethod(ABC):
                     "split": str(split),
                     "cache_hit": cache_hit,
                 }
+                if self._evaluation_cache_context_events_enabled():
+                    identity.update(
+                        cache_context=cache_context,
+                        cache_context_observable=context_observable,
+                        cache_decision_source=decision_source,
+                    )
                 self._emit_evaluation_event(
                     "candidate_task_request_started",
                     **identity,
@@ -348,11 +432,22 @@ class BaseMethod(ABC):
                     split=split,
                     max_samples=max_valid_samples if split == "valid" else None,
                     model_name_or_path=self.model_name_or_path,
+                    cache_hit_override=cache_hit,
                 )
-                futures[future] = (identity, started_ns)
+                futures[future] = (
+                    identity,
+                    started_ns,
+                    individual,
+                    cache_context,
+                )
             #TODO: try to fix parallel bug, delete as_completed
             for future in as_completed(futures):
-                identity, started_ns = futures[future]
+                (
+                    identity,
+                    started_ns,
+                    individual,
+                    cache_context,
+                ) = futures[future]
                 try:
                     result = future.result()
                     task_scores[result["id"]] = {
@@ -374,6 +469,12 @@ class BaseMethod(ABC):
                         duration_ns=time.monotonic_ns() - started_ns,
                     )
                 else:
+                    self.record_evaluation_cache_context(
+                        individual=individual,
+                        task_name=str(task),
+                        split=str(split),
+                        cache_context=cache_context,
+                    )
                     self._emit_evaluation_event(
                         "candidate_task_request_finished",
                         **identity,
@@ -423,19 +524,36 @@ class BaseMethod(ABC):
                 except Exception:
                     weighted_score = None
             metadata = vector_metadata[candidate_ordinal]
+            fields = {
+                "candidate_id": candidate_id,
+                "candidate_ordinal": candidate_ordinal,
+                "split": str(split),
+                "complete_cache_hit": metadata["complete_cache_hit"],
+                "uncached_vector_started": metadata[
+                    "uncached_vector_started"
+                ],
+                "success": failed_task_count == 0,
+                "ordered_task_scores": ordered_scores,
+                "successful_task_count": successful_task_count,
+                "failed_task_count": failed_task_count,
+                "weighted_score": weighted_score,
+                "duration_ns": time.monotonic_ns() - metadata["started_ns"],
+            }
+            if self._evaluation_cache_context_events_enabled():
+                fields.update(
+                    ordered_task_cache_contexts=[
+                        [task, context]
+                        for task, context in metadata[
+                            "ordered_task_cache_contexts"
+                        ]
+                    ],
+                    provenance_complete_cache_contexts=metadata[
+                        "provenance_complete_cache_contexts"
+                    ],
+                )
             self._emit_evaluation_event(
                 "candidate_vector_request_finished",
-                candidate_id=candidate_id,
-                candidate_ordinal=candidate_ordinal,
-                split=str(split),
-                complete_cache_hit=metadata["complete_cache_hit"],
-                uncached_vector_started=metadata["uncached_vector_started"],
-                success=failed_task_count == 0,
-                ordered_task_scores=ordered_scores,
-                successful_task_count=successful_task_count,
-                failed_task_count=failed_task_count,
-                weighted_score=weighted_score,
-                duration_ns=time.monotonic_ns() - metadata["started_ns"],
+                **fields,
             )
     
     def compute_weighted_score(self, task_scores: Dict[str, Dict[str, float]]) -> Dict[str, Dict]:
@@ -476,36 +594,59 @@ class BaseMethod(ABC):
             for index, individual in enumerate(individuals)
         }
         vector_metadata = {}
+        cache_metadata: Dict[tuple[int, str], Dict[str, Any]] = {}
         for candidate_ordinal, individual in enumerate(individuals):
             cache_states = []
+            ordered_contexts = []
             for task in self.tasks:
-                cache_probe = getattr(
-                    individual,
-                    "is_task_evaluation_cached",
-                    None,
+                task_name = str(task)
+                cache_context = self.get_evaluation_cache_context(
+                    individual=individual,
+                    task_name=task_name,
+                    split=str(split),
                 )
-                cache_states.append(
-                    bool(cache_probe(task=task, return_predictions=False))
-                    if callable(cache_probe)
-                    else bool(
-                        getattr(individual, "evaluated", {}).get(task, False)
-                    )
+                cache_hit = self.is_evaluation_cache_hit(
+                    individual=individual,
+                    task_name=task_name,
+                    split=str(split),
+                    cache_context=cache_context,
                 )
+                cache_states.append(cache_hit)
+                ordered_contexts.append((task_name, cache_context))
+                cache_metadata[(id(individual), task_name)] = {
+                    "cache_context": cache_context,
+                    "cache_hit": cache_hit,
+                }
             complete_cache_hit = all(cache_states)
+            provenance_complete = all(
+                context is not None for _, context in ordered_contexts
+            )
             metadata = {
                 "complete_cache_hit": complete_cache_hit,
                 "uncached_vector_started": not complete_cache_hit,
                 "started_ns": time.monotonic_ns(),
+                "ordered_task_cache_contexts": tuple(ordered_contexts),
+                "provenance_complete_cache_contexts": provenance_complete,
             }
             vector_metadata[candidate_ordinal] = metadata
+            fields = {
+                "candidate_id": str(individual.id),
+                "candidate_ordinal": candidate_ordinal,
+                "split": str(split),
+                "task_names": task_names.copy(),
+                "complete_cache_hit": complete_cache_hit,
+                "uncached_vector_started": not complete_cache_hit,
+            }
+            if self._evaluation_cache_context_events_enabled():
+                fields.update(
+                    ordered_task_cache_contexts=[
+                        [task, context] for task, context in ordered_contexts
+                    ],
+                    provenance_complete_cache_contexts=provenance_complete,
+                )
             self._emit_evaluation_event(
                 "candidate_vector_request_started",
-                candidate_id=str(individual.id),
-                candidate_ordinal=candidate_ordinal,
-                split=str(split),
-                task_names=task_names.copy(),
-                complete_cache_hit=complete_cache_hit,
-                uncached_vector_started=not complete_cache_hit,
+                **fields,
             )
 
         # 1. Evaluate on each task separately
@@ -520,6 +661,7 @@ class BaseMethod(ABC):
                 candidate_ordinals=candidate_ordinals,
                 task_ordinal=task_ordinal,
                 task_count=task_count,
+                cache_metadata=cache_metadata,
             )
         
         # 2. Compute the weighted score
