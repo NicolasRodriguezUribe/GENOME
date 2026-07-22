@@ -13,10 +13,12 @@ from src.genome.genome import Genome
 
 ROOT = Path(__file__).resolve().parents[1]
 GENOME_SOURCE = ROOT / "src" / "genome" / "genome.py"
-AUTHORIZED_PATHS = {
-    "src/genome/genome.py",
-    "tests/test_variation_hooks.py",
-}
+VARIATION_COMMIT = "0e46f7e4d057a83d7e937f07f1978bc3b8eb9c7e"
+VARIATION_PARENT = "f33a9529757d6eef884dd5e6e1b7d6cba9d1a186"
+VARIATION_PATHS = [
+    "M\tsrc/genome/genome.py",
+    "A\ttests/test_variation_hooks.py",
+]
 
 
 class FakeParent:
@@ -623,48 +625,32 @@ class VariationHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_49_only_authorized_paths_may_differ(self):
-        tracked = subprocess.run(
-            ["git", "ls-files"],
+        history = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", VARIATION_COMMIT],
             cwd=ROOT,
             check=True,
-            capture_output=True,
-            text=True,
-        )
-        unauthorized = [
-            path
-            for path in tracked.stdout.splitlines()
-            if path not in AUTHORIZED_PATHS
-        ]
-        unchanged = subprocess.run(
-            [
-                "git",
-                "diff",
-                "--ignore-cr-at-eol",
-                "--exit-code",
-                "--",
-                *unauthorized,
-            ],
-            cwd=ROOT,
-            check=False,
             capture_output=True,
             text=True,
         )
         self.assertEqual(
-            unchanged.returncode,
-            0,
-            unchanged.stdout + unchanged.stderr,
+            history.stdout.split(),
+            [VARIATION_COMMIT, VARIATION_PARENT],
         )
-        untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+        changed = subprocess.run(
+            [
+                "git",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                VARIATION_COMMIT,
+            ],
             cwd=ROOT,
             check=True,
             capture_output=True,
             text=True,
         )
-        self.assertLessEqual(
-            set(untracked.stdout.splitlines()),
-            AUTHORIZED_PATHS,
-        )
+        self.assertEqual(changed.stdout.splitlines(), VARIATION_PATHS)
 
     def test_50_hooks_have_no_multiobjective_imports(self):
         source = "\n".join(

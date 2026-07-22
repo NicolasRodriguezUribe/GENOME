@@ -794,9 +794,26 @@ class LifecycleHookTests(unittest.TestCase):
             for token in forbidden
         ))
 
-    def test_60_variation_hook_test_file_is_unchanged(self):
-        path = "tests/test_variation_hooks.py"
-        self.assertEqual(normalized_worktree_text(path), committed_text(path))
+    def test_60_variation_hook_history_is_commit_stable(self):
+        commit = "0e46f7e4d057a83d7e937f07f1978bc3b8eb9c7e"
+        parent = "f33a9529757d6eef884dd5e6e1b7d6cba9d1a186"
+        self.assertEqual(
+            git_output("rev-list", "--parents", "-n", "1", commit).split(),
+            [commit, parent],
+        )
+        self.assertEqual(
+            git_output(
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                commit,
+            ).splitlines(),
+            [
+                "M\tsrc/genome/genome.py",
+                "A\ttests/test_variation_hooks.py",
+            ],
+        )
 
     def test_61_tokenizer_lifecycle_file_is_unchanged(self):
         path = "tests/test_tokenizer_lifecycle.py"

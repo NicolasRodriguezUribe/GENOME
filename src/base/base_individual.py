@@ -49,6 +49,16 @@ class BaseIndividual(ABC):
             config=self.config_path
         )
         self.weight_path = save_path
+
+    def is_task_evaluation_cached(
+        self,
+        *,
+        task: str,
+        return_predictions: bool = False,
+    ) -> bool:
+        """Report whether ``fitness`` will return a cached task score."""
+
+        return bool(self.evaluated.get(task, False)) and not return_predictions
     
     def fitness(self, task: str, llm: OpenAI, lora_path: str, split: str, calculate_ppl: bool=False, return_predictions: bool=False, max_samples: int | None = None, **kwargs) -> Dict:
         """Calculate the fitness of the individual.
@@ -58,7 +68,10 @@ class BaseIndividual(ABC):
         if task not in self.evaluated:
             self.evaluated[task] = False
         
-        if self.evaluated[task] and not return_predictions:
+        if self.is_task_evaluation_cached(
+            task=task,
+            return_predictions=return_predictions,
+        ):
             return {
                 "id": self.id,
                 "path": lora_path,

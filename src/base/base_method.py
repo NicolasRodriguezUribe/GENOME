@@ -1,8 +1,10 @@
 import random
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Any, Literal, Sequence
+from typing import Dict, List, Optional, Any, Literal, Sequence, Mapping
 import json
+import math
 import os
+import time
 from loguru import logger
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter, defaultdict
@@ -19,6 +21,10 @@ import pandas as pd
 from src.evaluate.bert_score import get_best_sentence
 from src.evaluate.FLORES101.scoring import calcuate_bleu_score
 from src.base.tokenizer_provider import get_shared_tokenizer
+
+
+EVALUATION_EVENT_SCHEMA = "genome.evaluation-event/v1"
+_EVALUATION_ERROR_MESSAGE_LIMIT = 512
 
 
 class BaseMethod(ABC):
@@ -111,6 +117,32 @@ class BaseMethod(ABC):
     ) -> List[float]:
         """Return weights for an initial expert merge."""
         return []
+
+    def on_evaluation_event(self, event: Mapping[str, Any]) -> None:
+        """Observe an evaluation event; scalar GENOME retains no events."""
+
+        return None
+
+    def _emit_evaluation_event(self, kind: str, **fields: Any) -> None:
+        event = {
+            "schema_version": EVALUATION_EVENT_SCHEMA,
+            "event_kind": kind,
+            **fields,
+        }
+        self.on_evaluation_event(event)
+
+    @staticmethod
+    def _finite_event_score(value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("evaluation score must be a real number")
+        normalized = float(value)
+        if not math.isfinite(normalized):
+            raise ValueError("evaluation score must be finite")
+        return normalized
+
+    @staticmethod
+    def _bounded_evaluation_error(error: Exception) -> str:
+        return str(error)[:_EVALUATION_ERROR_MESSAGE_LIMIT]
     
     def init_models(self) -> None:
         """Initialize OpenAI API clients for each base URL."""
@@ -210,37 +242,160 @@ class BaseMethod(ABC):
         
         return perplexity
     
-    def evaluate_single_task(self, individuals: List, task: str, split: str = "valid", max_valid_samples: int | None = None) -> Dict[str, Any]:
+    def evaluate_single_task(
+        self,
+        individuals: List,
+        task: str,
+        split: str = "valid",
+        max_valid_samples: int | None = None,
+        *,
+        candidate_ordinals: Optional[Dict[int, int]] = None,
+        task_ordinal: Optional[int] = None,
+        task_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Evaluate individuals on a single task."""
         if max_valid_samples is None:
             max_valid_samples = self.max_valid_samples
+        if candidate_ordinals is None:
+            candidate_ordinals = {
+                id(individual): index
+                for index, individual in enumerate(individuals)
+            }
+        if task_ordinal is None:
+            task_ordinal = self.tasks.index(task) if task in self.tasks else 0
+        if task_count is None:
+            task_count = len(self.tasks)
         task_scores = {}
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = []
+            futures = {}
             for idx, individual in enumerate(individuals):
-                futures.append(
-                    executor.submit(
-                        individual.fitness,
-                        task=task,
-                        llm=self.llms[idx % len(self.llms)],
-                        lora_path=individual.weight_path,
-                        split=split,
-                        max_samples=max_valid_samples if split == "valid" else None,
-                        model_name_or_path=self.model_name_or_path,
-                    )
+                candidate_ordinal = candidate_ordinals[id(individual)]
+                request_ordinal = (
+                    candidate_ordinal * task_count + task_ordinal
                 )
+                cache_probe = getattr(
+                    individual,
+                    "is_task_evaluation_cached",
+                    None,
+                )
+                cache_hit = (
+                    bool(cache_probe(task=task, return_predictions=False))
+                    if callable(cache_probe)
+                    else bool(getattr(individual, "evaluated", {}).get(task, False))
+                )
+                identity = {
+                    "candidate_id": str(individual.id),
+                    "candidate_ordinal": candidate_ordinal,
+                    "task_name": str(task),
+                    "task_ordinal": task_ordinal,
+                    "request_ordinal": request_ordinal,
+                    "split": str(split),
+                    "cache_hit": cache_hit,
+                }
+                self._emit_evaluation_event(
+                    "candidate_task_request_started",
+                    **identity,
+                    attempt_index=1,
+                    prompt_attempts_observable=False,
+                )
+                started_ns = time.monotonic_ns()
+                future = executor.submit(
+                    individual.fitness,
+                    task=task,
+                    llm=self.llms[idx % len(self.llms)],
+                    lora_path=individual.weight_path,
+                    split=split,
+                    max_samples=max_valid_samples if split == "valid" else None,
+                    model_name_or_path=self.model_name_or_path,
+                )
+                futures[future] = (identity, started_ns)
             #TODO: try to fix parallel bug, delete as_completed
             for future in as_completed(futures):
+                identity, started_ns = futures[future]
                 try:
                     result = future.result()
                     task_scores[result["id"]] = {
                         "score": result["score"],
                         "path": result["path"]
                     }
+                    event_score = self._finite_event_score(result["score"])
                 except Exception as e:
                     logger.error(f"Error processing future result: {str(e)}")
+                    self._emit_evaluation_event(
+                        "candidate_task_request_finished",
+                        **identity,
+                        attempt_index=1,
+                        prompt_attempts_observable=False,
+                        success=False,
+                        score=None,
+                        error_type=type(e).__name__,
+                        error_message=self._bounded_evaluation_error(e),
+                        duration_ns=time.monotonic_ns() - started_ns,
+                    )
+                else:
+                    self._emit_evaluation_event(
+                        "candidate_task_request_finished",
+                        **identity,
+                        attempt_index=1,
+                        prompt_attempts_observable=False,
+                        success=True,
+                        score=event_score,
+                        error_type=None,
+                        error_message=None,
+                        duration_ns=time.monotonic_ns() - started_ns,
+                    )
                 
         return task_scores
+
+    def _emit_vector_finished_events(
+        self,
+        *,
+        individuals: List,
+        split: str,
+        all_task_scores: Dict[str, Dict[str, Any]],
+        weighted_scores: Dict[str, Dict[str, Any]],
+        vector_metadata: Dict[int, Dict[str, Any]],
+    ) -> None:
+        for candidate_ordinal, individual in enumerate(individuals):
+            candidate_id = str(individual.id)
+            ordered_scores = []
+            successful_task_count = 0
+            for task in self.tasks:
+                result = all_task_scores.get(task, {}).get(individual.id)
+                score = None
+                if result is not None:
+                    try:
+                        score = self._finite_event_score(result["score"])
+                    except Exception:
+                        score = None
+                if score is not None:
+                    successful_task_count += 1
+                ordered_scores.append([str(task), score])
+            failed_task_count = len(self.tasks) - successful_task_count
+            weighted_score = None
+            weighted = weighted_scores.get(individual.id)
+            if weighted is not None:
+                try:
+                    weighted_score = self._finite_event_score(
+                        weighted["weighted_score"]
+                    )
+                except Exception:
+                    weighted_score = None
+            metadata = vector_metadata[candidate_ordinal]
+            self._emit_evaluation_event(
+                "candidate_vector_request_finished",
+                candidate_id=candidate_id,
+                candidate_ordinal=candidate_ordinal,
+                split=str(split),
+                complete_cache_hit=metadata["complete_cache_hit"],
+                uncached_vector_started=metadata["uncached_vector_started"],
+                success=failed_task_count == 0,
+                ordered_task_scores=ordered_scores,
+                successful_task_count=successful_task_count,
+                failed_task_count=failed_task_count,
+                weighted_score=weighted_score,
+                duration_ns=time.monotonic_ns() - metadata["started_ns"],
+            )
     
     def compute_weighted_score(self, task_scores: Dict[str, Dict[str, float]]) -> Dict[str, Dict]:
         """Compute the weighted score for the individuals in all tasks."""
@@ -272,25 +427,80 @@ class BaseMethod(ABC):
             logger.warning(f"Evaluate split is not valid, got {split}.")
         if max_valid_samples is None:
             max_valid_samples = self.max_valid_samples
-        
+
+        task_names = [str(task) for task in self.tasks]
+        task_count = len(self.tasks)
+        candidate_ordinals = {
+            id(individual): index
+            for index, individual in enumerate(individuals)
+        }
+        vector_metadata = {}
+        for candidate_ordinal, individual in enumerate(individuals):
+            cache_states = []
+            for task in self.tasks:
+                cache_probe = getattr(
+                    individual,
+                    "is_task_evaluation_cached",
+                    None,
+                )
+                cache_states.append(
+                    bool(cache_probe(task=task, return_predictions=False))
+                    if callable(cache_probe)
+                    else bool(
+                        getattr(individual, "evaluated", {}).get(task, False)
+                    )
+                )
+            complete_cache_hit = all(cache_states)
+            metadata = {
+                "complete_cache_hit": complete_cache_hit,
+                "uncached_vector_started": not complete_cache_hit,
+                "started_ns": time.monotonic_ns(),
+            }
+            vector_metadata[candidate_ordinal] = metadata
+            self._emit_evaluation_event(
+                "candidate_vector_request_started",
+                candidate_id=str(individual.id),
+                candidate_ordinal=candidate_ordinal,
+                split=str(split),
+                task_names=task_names.copy(),
+                complete_cache_hit=complete_cache_hit,
+                uncached_vector_started=not complete_cache_hit,
+            )
+
         # 1. Evaluate on each task separately
         all_task_scores = dict()
-        for task in self.tasks:
+        for task_ordinal, task in enumerate(self.tasks):
             logger.info(f"Evaluating on task: {task}")
             all_task_scores[task] = self.evaluate_single_task(
                 individuals=individuals,
                 task=task,
                 split=split,
                 max_valid_samples=max_valid_samples,
+                candidate_ordinals=candidate_ordinals,
+                task_ordinal=task_ordinal,
+                task_count=task_count,
             )
         
         # 2. Compute the weighted score
-        weighted_scores = self.compute_weighted_score(all_task_scores)
-        
-        # 3. Update individual fitness scores
-        for individual in individuals:
-            if individual.id in weighted_scores:
-                individual.update_fitness(tasks=self.tasks, task_weights=self.task_weights)
+        weighted_scores = {}
+        try:
+            weighted_scores = self.compute_weighted_score(all_task_scores)
+
+            # 3. Update individual fitness scores
+            for individual in individuals:
+                if individual.id in weighted_scores:
+                    individual.update_fitness(
+                        tasks=self.tasks,
+                        task_weights=self.task_weights,
+                    )
+        finally:
+            self._emit_vector_finished_events(
+                individuals=individuals,
+                split=split,
+                all_task_scores=all_task_scores,
+                weighted_scores=weighted_scores,
+                vector_metadata=vector_metadata,
+            )
                      
         # 4. Log results
         for individual_id, result in weighted_scores.items():
