@@ -174,6 +174,52 @@ class BaseMethod(ABC):
 
         return None
 
+    def execute_candidate_task_attempt(
+        self,
+        *,
+        individual: Any,
+        task_name: str,
+        llm: Any,
+        lora_path: str,
+        split: str,
+        max_samples: int | None,
+        model_name_or_path: str,
+        cache_hit: bool,
+        cache_context: str | None,
+        request_ordinal: int,
+        attempt_index: int,
+        return_predictions: bool,
+    ) -> Mapping[str, Any]:
+        """Execute one candidate-task attempt using the scalar path."""
+
+        return individual.fitness(
+            task=task_name,
+            llm=llm,
+            lora_path=lora_path,
+            split=split,
+            max_samples=max_samples,
+            model_name_or_path=model_name_or_path,
+            cache_hit_override=cache_hit,
+            return_predictions=return_predictions,
+        )
+
+    def apply_candidate_task_attempt_result(
+        self,
+        *,
+        individual: Any,
+        task_name: str,
+        split: str,
+        cache_hit: bool,
+        cache_context: str | None,
+        request_ordinal: int,
+        attempt_index: int,
+        return_predictions: bool,
+        result: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Apply an attempt result; scalar execution already mutated state."""
+
+        return result
+
     def _evaluation_cache_context_events_enabled(self) -> bool:
         """Return whether a subclass adopted the cache-context protocol."""
 
@@ -424,21 +470,43 @@ class BaseMethod(ABC):
                     prompt_attempts_observable=False,
                 )
                 started_ns = time.monotonic_ns()
-                future = executor.submit(
-                    individual.fitness,
-                    task=task,
-                    llm=self.llms[idx % len(self.llms)],
-                    lora_path=individual.weight_path,
-                    split=split,
-                    max_samples=max_valid_samples if split == "valid" else None,
-                    model_name_or_path=self.model_name_or_path,
-                    cache_hit_override=cache_hit,
-                )
+                if cache_hit:
+                    future = executor.submit(
+                        individual.fitness,
+                        task=task,
+                        llm=self.llms[idx % len(self.llms)],
+                        lora_path=individual.weight_path,
+                        split=split,
+                        max_samples=(
+                            max_valid_samples if split == "valid" else None
+                        ),
+                        model_name_or_path=self.model_name_or_path,
+                        cache_hit_override=cache_hit,
+                    )
+                else:
+                    future = executor.submit(
+                        self.execute_candidate_task_attempt,
+                        individual=individual,
+                        task_name=str(task),
+                        llm=self.llms[idx % len(self.llms)],
+                        lora_path=individual.weight_path,
+                        split=str(split),
+                        max_samples=(
+                            max_valid_samples if split == "valid" else None
+                        ),
+                        model_name_or_path=self.model_name_or_path,
+                        cache_hit=cache_hit,
+                        cache_context=cache_context,
+                        request_ordinal=request_ordinal,
+                        attempt_index=1,
+                        return_predictions=False,
+                    )
                 futures[future] = (
                     identity,
                     started_ns,
                     individual,
                     cache_context,
+                    not cache_hit,
                 )
             #TODO: try to fix parallel bug, delete as_completed
             for future in as_completed(futures):
@@ -447,9 +515,22 @@ class BaseMethod(ABC):
                     started_ns,
                     individual,
                     cache_context,
+                    apply_attempt_result,
                 ) = futures[future]
                 try:
                     result = future.result()
+                    if apply_attempt_result:
+                        result = self.apply_candidate_task_attempt_result(
+                            individual=individual,
+                            task_name=identity["task_name"],
+                            split=identity["split"],
+                            cache_hit=identity["cache_hit"],
+                            cache_context=cache_context,
+                            request_ordinal=identity["request_ordinal"],
+                            attempt_index=1,
+                            return_predictions=False,
+                            result=result,
+                        )
                     task_scores[result["id"]] = {
                         "score": result["score"],
                         "path": result["path"]
